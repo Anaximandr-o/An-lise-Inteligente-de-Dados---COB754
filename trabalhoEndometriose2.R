@@ -367,7 +367,7 @@ ggroc(roc_teste_mlp, linewidth = 1.2) +
 
 
 # ============================================================
-# K-means (aprendizado não supervisionado) com as variáveis confirmadas pelo Boruta
+# K-means (aprendizado não supervisionado)
 # ============================================================
 library(cluster)
 library(factoextra)
@@ -375,22 +375,25 @@ library(fpc)
 
 ### Preparação dos dados ###
 
-# Mesma matriz da MLP: numéricas padronizadas (média e DP do TREINO) + colunas one-hot.
-# O K-means não usa a resposta: o CAR_CAT só entra depois, para validar os grupos.
-x_treino_km <- x_treino_mlp
-x_teste_km  <- x_teste_mlp
+# Aprendizado não supervisionado: usa todas as observações (sem divisão treino/teste)
+# e não usa o desfecho (CAR_CAT) em nenhuma etapa do agrupamento.
+# Variáveis: todas as candidatas do form_rf (menos o desfecho), exceto as constantes ou quase constantes
+# (depois de padronizada, uma variável quase constante vira outlier e forma um grupo com 2 ou 3 observações).
+vars_km <- setdiff(all.vars(form_rf), "CAR_CAT")
+vars_km <- vars_km[sapply(dados[, vars_km, drop = FALSE], function(v) max(table(v)) / length(v) < 0.99)] # Remove variáveis com 99% ou mais dos valores iguais
+vars_km
+
+# Variáveis removidas
+setdiff(all.vars(form_rf), c("CAR_CAT", vars_km))
+
+# One-hot dos fatores (mesma função do XGBoost) e numéricas padronizadas (média 0, DP 1)
+x_km <- fazer_matriz(dados[, vars_km, drop = FALSE])
+
+vars_num_km <- vars_km[sapply(dados[, vars_km, drop = FALSE], is.numeric)]
+x_km[, vars_num_km] <- scale(x_km[, vars_num_km, drop = FALSE])
 
 # Distâncias euclidianas entre as observações (silhueta e validações)
-dist_treino_km <- dist(x_treino_km)
-dist_teste_km  <- dist(x_teste_km)
-
-# O K-means não tem predict(): cada observação nova vai para o grupo do centróide mais próximo
-atribuir_grupo <- function(x, centros) {
-  dist_centros <- sapply(1:nrow(centros), function(j) {
-    rowSums(sweep(x, 2, centros[j, ])^2)
-  })
-  max.col(-dist_centros, ties.method = "first")
-}
+dist_km <- dist(x_km)
 
 ### Escolha do número de grupos (k) e métricas de avaliação ###
 
@@ -404,17 +407,17 @@ grid_km$silhueta <- NA_real_ # Distância do próprio grupo e distância dos viz
 for (i in 1:nrow(grid_km)) {
   set.seed(100)
   km_i <- kmeans(
-    x_treino_km,
+    x_km,
     centers = grid_km$k[i],
     nstart = 25,
     iter.max = 100
   )
-  sil_i <- silhouette(km_i$cluster, dist_treino_km)
+  sil_i <- silhouette(km_i$cluster, dist_km)
   
   grid_km$sse[i]      <- km_i$tot.withinss
   grid_km$r2[i]       <- km_i$betweenss / km_i$totss
   grid_km$ch[i]       <- (km_i$betweenss / (grid_km$k[i] - 1)) /
-    (km_i$tot.withinss / (nrow(x_treino_km) - grid_km$k[i]))
+    (km_i$tot.withinss / (nrow(x_km) - grid_km$k[i]))
   grid_km$silhueta[i] <- mean(sil_i[, "sil_width"])
 }
 
@@ -461,7 +464,7 @@ k_final <- 9
 
 set.seed(100)
 modelo_km <- kmeans(
-  x_treino_km,
+  x_km,
   centers = k_final,
   nstart = 25,
   iter.max = 100
@@ -472,22 +475,19 @@ modelo_km$size
 modelo_km$withinss
 modelo_km$betweenss / modelo_km$totss
 
-# Grupo de cada observação (no teste: centróide mais próximo, calculado no treino)
-grupo_treino_km <- modelo_km$cluster
-grupo_teste_km  <- atribuir_grupo(x_teste_km, modelo_km$centers)
-
-table(grupo_treino_km)
-table(grupo_teste_km)
+# Grupo de cada observação
+grupo_km <- modelo_km$cluster
+table(grupo_km)
 
 ### Visualização dos grupos ###
 
 # Projeção nas duas primeiras componentes principais.
 # Centraliza sem reescalar (o stand = FALSE do fviz_cluster também desliga a centralização)
-x_treino_km_c <- scale(x_treino_km, scale = FALSE)
+x_km_c <- scale(x_km, scale = FALSE)
 
 fviz_cluster(
   modelo_km,
-  data = x_treino_km_c,
+  data = x_km_c,
   stand = FALSE,
   geom = "point",
   palette = "jco",
@@ -495,25 +495,15 @@ fviz_cluster(
   ggtheme = theme_minimal(base_size = 13)
 )
 
-# Mesma projeção, colorida pela classe real
-fviz_cluster(
-  list(data = x_treino_km_c, cluster = treino$CAR_CAT),
-  stand = FALSE,
-  geom = "point",
-  palette = "jco",
-  main = "Classe real (CAR_CAT) na mesma projeção",
-  ggtheme = theme_minimal(base_size = 13)
-)
-
 # Colunas que mais pesam em cada eixo (Dim1 = PC1, Dim2 = PC2)
-pca_km <- prcomp(x_treino_km)
+pca_km <- prcomp(x_km)
 cargas_km <- pca_km$rotation[, 1:2]
 
 cargas_km[order(-abs(cargas_km[, "PC1"]))[1:8], ]
 cargas_km[order(-abs(cargas_km[, "PC2"]))[1:8], ]
 
 # Silhueta de cada observação
-sil_km <- silhouette(grupo_treino_km, dist_treino_km)
+sil_km <- silhouette(grupo_km, dist_km)
 
 fviz_silhouette(
   sil_km,
@@ -524,44 +514,24 @@ fviz_silhouette(
 # Observações com silhueta negativa (possivelmente no grupo errado)
 sum(sil_km[, "sil_width"] < 0)
 
-### Validação interna e externa ###
+### Validação interna ###
 
-# cluster.stats (pacote fpc):
-# interna = silhueta, Dunn, razão within/between (wb.ratio) e Calinski-Harabasz (ch)
-# externa = Rand ajustado e VI (Variation of Information) contra a classe real
-stats_treino_km <- cluster.stats(
-  dist_treino_km,
-  grupo_treino_km,
-  alt.clustering = as.integer(treino$CAR_CAT)
-)
-
-stats_teste_km <- cluster.stats(
-  dist_teste_km,
-  grupo_teste_km,
-  alt.clustering = as.integer(teste$CAR_CAT)
-)
+# cluster.stats (pacote fpc): silhueta, Dunn, razão within/between (wb.ratio) e Calinski-Harabasz (ch)
+stats_km <- cluster.stats(dist_km, grupo_km)
 
 metricas_km <- data.frame(
-  Base = c("Treino", "Teste"),
-  Silhueta = c(stats_treino_km$avg.silwidth, stats_teste_km$avg.silwidth),
-  Dunn = c(stats_treino_km$dunn, stats_teste_km$dunn),
-  Razao_WB = c(stats_treino_km$wb.ratio, stats_teste_km$wb.ratio),
-  CH = c(stats_treino_km$ch, stats_teste_km$ch),
-  Rand_ajustado = c(stats_treino_km$corrected.rand, stats_teste_km$corrected.rand),
-  VI = c(stats_treino_km$vi, stats_teste_km$vi)
+  Silhueta = stats_km$avg.silwidth,
+  Dunn = stats_km$dunn,
+  Razao_WB = stats_km$wb.ratio,
+  CH = stats_km$ch
 )
 
 metricas_km
 
-# Grupos x classe real
-table(Grupo = grupo_treino_km, CAR_CAT = treino$CAR_CAT)
-table(Grupo = grupo_teste_km, CAR_CAT = teste$CAR_CAT)
+### Perfil dos grupos ###
 
-### Perfil dos grupos (treino) ###
-
-perfil_km <- treino[, vars_boruta, drop = FALSE]
-perfil_km$CAR_CAT <- treino$CAR_CAT
-perfil_km$Grupo <- factor(grupo_treino_km)
+perfil_km <- dados[, vars_km, drop = FALSE]
+perfil_km$Grupo <- factor(grupo_km)
 
 tabela_perfil_km <- tbl_summary(
   perfil_km,
@@ -570,121 +540,3 @@ tabela_perfil_km <- tbl_summary(
 )
 tabela_perfil_km <- add_overall(tabela_perfil_km)
 tabela_perfil_km
-
-### Predições e desempenho ###
-
-# Escore de cada grupo = proporção de Urgencia no TREINO.
-# Cada observação do teste recebe o escore do grupo do seu centróide mais próximo.
-prop_urg_km <- tapply(
-  treino$CAR_CAT == "Urgencia",
-  factor(grupo_treino_km, levels = 1:k_final),
-  mean
-)
-prop_urg_km
-
-prob_teste_km <- as.numeric(prop_urg_km[grupo_teste_km])
-
-# % de Urgencia em cada grupo (treino e teste)
-prop_urg_teste_km <- tapply(
-  teste$CAR_CAT == "Urgencia",
-  factor(grupo_teste_km, levels = 1:k_final),
-  mean
-)
-
-df_urg_km <- data.frame(
-  Grupo = factor(rep(1:k_final, times = 2)),
-  Base = factor(rep(c("Treino", "Teste"), each = k_final), levels = c("Treino", "Teste")),
-  Urgencia = 100 * c(as.numeric(prop_urg_km), as.numeric(prop_urg_teste_km))
-)
-
-ggplot(df_urg_km, aes(x = Grupo, y = Urgencia, fill = Base)) +
-  geom_col(position = "dodge") +
-  geom_text(
-    aes(label = round(Urgencia, 1)),
-    position = position_dodge(width = 0.9),
-    vjust = -0.4
-  ) +
-  geom_hline(
-    yintercept = 100 * mean(treino$CAR_CAT == "Urgencia"),
-    linetype = "dashed",
-    color = "gray40"
-  ) +
-  labs(
-    title = "% de Urgência por grupo - K-means",
-    subtitle = "Linha tracejada = % de Urgência no treino inteiro",
-    x = "Grupo",
-    y = "% de Urgência"
-  ) +
-  theme_minimal(base_size = 13)
-
-# ROC e AUC (escore alto = mais Urgencia)
-roc_teste_km <- roc(
-  teste$CAR_CAT,
-  prob_teste_km,
-  levels = c("Eletiva", "Urgencia"),
-  direction = "<",
-  quiet = TRUE
-)
-
-auc_teste_km <- auc(roc_teste_km)
-auc_teste_km
-
-# IC95% da AUC
-ci_auc_km <- ci.auc(roc_teste_km)
-ci_auc_km
-
-# Melhor ponto de corte (Índice de Youden)
-melhor_corte_km <- coords(
-  roc_teste_km,
-  x = "best",
-  best.method = "youden",
-  ret = c("threshold", "specificity", "sensitivity")
-)
-
-melhor_corte_km
-corte_otimo_km <- as.numeric(melhor_corte_km$threshold[1])
-
-classe_teste_km <- factor(
-  ifelse(prob_teste_km >= corte_otimo_km, "Urgencia", "Eletiva"),
-  levels = c("Eletiva", "Urgencia")
-)
-
-# Matriz de confusão
-confusionMatrix(
-  classe_teste_km,
-  teste$CAR_CAT,
-  positive = "Urgencia"
-)
-
-### Curva ROC ###
-
-ggroc(roc_teste_km, linewidth = 1.2) +
-  geom_abline(
-    slope = 1,
-    intercept = 1,
-    linetype = "dashed",
-    color = "gray"
-  ) +
-  # Adiciona o ponto de corte ótimo no gráfico
-  geom_point(
-    aes(x = melhor_corte_km$specificity[1], y = melhor_corte_km$sensitivity[1]),
-    color = "red",
-    size = 4
-  ) +
-  annotate(
-    "text",
-    x = melhor_corte_km$specificity[1] - 0.05,
-    y = melhor_corte_km$sensitivity[1] - 0.05,
-    label = paste("Corte:", round(corte_otimo_km, 2)),
-    color = "red",
-    size = 4
-  ) +
-  labs(
-    title = "Curva ROC - K-means",
-    subtitle = paste0(
-      "AUC = ", round(as.numeric(auc_teste_km), 3)
-    ),
-    x = "Especificidade",
-    y = "Sensibilidade"
-  ) +
-  theme_minimal(base_size = 13)
