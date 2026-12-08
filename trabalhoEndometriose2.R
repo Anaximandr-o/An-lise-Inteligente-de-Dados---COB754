@@ -460,7 +460,7 @@ ggplot(grid_km, aes(x = k, y = silhueta)) +
 
 ### Modelo final ###
 
-k_final <- 9
+k_final <- 8
 
 set.seed(100)
 modelo_km <- kmeans(
@@ -540,3 +540,21 @@ tabela_perfil_km <- tbl_summary(
 )
 tabela_perfil_km <- add_overall(tabela_perfil_km)
 tabela_perfil_km
+
+
+
+### Associação entre grupos e variável resposta ###
+
+dados_resultado_km <- dados |>
+  dplyr::mutate(
+    Grupo = factor(grupo_km)
+  )
+
+# Frequências absolutas
+table(dados_resultado_km$Grupo, dados_resultado_km$CAR_CAT)
+
+# Frequências relativas por grupo
+prop.table(
+  table(dados_resultado_km$Grupo, dados_resultado_km$CAR_CAT),
+  margin = 1
+)
